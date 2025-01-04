@@ -1,4 +1,4 @@
-module mtg-signer
+module github.com/pandodao/mtg-signer
 
 go 1.21.3
 
