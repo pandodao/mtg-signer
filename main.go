@@ -16,7 +16,7 @@ import (
 
 var (
 	configPath    = flag.String("config", "config.yaml", "4swap legacy config file path")
-	sinceDuration = flag.Duration("since", time.Hour, "rollback duration")
+	sinceDuration = flag.Duration("since", 72*time.Hour, "rollback duration")
 )
 
 func main() {
