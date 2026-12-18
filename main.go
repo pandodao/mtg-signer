@@ -125,7 +125,10 @@ func handleOutput(ctx context.Context, client *mixin.Client, output *mixin.Multi
 		return nil
 	}
 
-	tx, err := mixinnet.NewClient(mixinnet.DefaultLegacyConfig).SendRawTransaction(ctx, sig.RawTransaction)
+	tx, err := mixinnet.NewClient(mixinnet.Config{
+		Safe:  false,
+		Hosts: []string{"http://node-42.f1ex.io:8239"},
+	}).SendRawTransaction(ctx, sig.RawTransaction)
 	if err != nil {
 		log.Error("SendRawTransaction", slog.Any("err", err))
 		return err
