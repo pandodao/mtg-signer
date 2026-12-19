@@ -83,15 +83,21 @@ func main() {
 
 		log.Info("ListMultisigOutputs", slog.Int("count", len(outputs)))
 
+		var retryFrom time.Time
 		for _, output := range outputs {
 			opt.Offset = output.UpdatedAt
 			if output.State != mixin.UTXOStateSigned {
 				continue
 			}
 
-			if err := handleOutput(ctx, client, output, cfg); err != nil {
-				break
+			if err := handleOutput(ctx, client, output, cfg); err != nil && retryFrom.IsZero() {
+				retryFrom = output.UpdatedAt
 			}
+		}
+
+		// retry from the first failed output next round, the rest of the page is still handled
+		if !retryFrom.IsZero() {
+			opt.Offset = retryFrom
 		}
 	}
 }
