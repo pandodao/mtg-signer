@@ -63,6 +63,9 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Kill, os.Interrupt)
 	defer stop()
 
+	// txs this node has signed are kept as long as the rollback window
+	cache := newSignedCache(*sinceDuration)
+
 	slog.Info("signer start", slog.Time("offset", opt.Offset))
 
 	for {
@@ -83,35 +86,74 @@ func main() {
 
 		log.Info("ListMultisigOutputs", slog.Int("count", len(outputs)))
 
-		var retryFrom time.Time
-		for _, output := range outputs {
-			opt.Offset = output.UpdatedAt
-			if output.State != mixin.UTXOStateSigned {
-				continue
-			}
+		cache.prune(time.Now())
 
-			if err := handleOutput(ctx, client, output, cfg); err != nil && retryFrom.IsZero() {
-				retryFrom = output.UpdatedAt
-			}
-		}
+		next, skipped := handlePage(outputs, opt.Offset, cache, func(output *mixin.MultisigUTXO) (string, error) {
+			return handleOutput(ctx, client, output, cfg)
+		})
+		opt.Offset = next
 
-		// retry from the first failed output next round, the rest of the page is still handled
-		if !retryFrom.IsZero() {
-			opt.Offset = retryFrom
+		if skipped > 0 {
+			log.Info("skip outputs of handled or cached txs", slog.Int("outputs", skipped), slog.Int("cached_txs", cache.len()))
 		}
 	}
 }
 
-// output must be signed
-func handleOutput(ctx context.Context, client *mixin.Client, output *mixin.MultisigUTXO, cfg *Config) error {
-	log := slog.With(slog.String("utxo_id", output.UTXOID))
+// handlePage handles the signed outputs of a page in order, each tx once: other outputs of a tx
+// handled this round are skipped, and so are outputs whose tx is cached with the same signed_tx.
+// It returns the offset of the next round and the number of outputs skipped. The offset is the last
+// output's updated_at, or the first failed output's, so that output is retried next round while the
+// rest of the page is still handled. handle is handleOutput.
+func handlePage(outputs []*mixin.MultisigUTXO, offset time.Time, cache *signedCache, handle func(*mixin.MultisigUTXO) (string, error)) (next time.Time, skipped int) {
+	var (
+		retryFrom time.Time
+		handled   = map[string]bool{}
+	)
+
+	next = offset
+	for _, output := range outputs {
+		next = output.UpdatedAt
+		if output.State != mixin.UTXOStateSigned {
+			continue
+		}
+
+		if handled[output.SignedBy] || cache.has(output.SignedBy, output.SignedTx) {
+			skipped++
+			continue
+		}
+		if output.SignedBy != "" {
+			handled[output.SignedBy] = true
+		}
+
+		signedRaw, err := handle(output)
+		if err != nil && retryFrom.IsZero() {
+			retryFrom = output.UpdatedAt
+		}
+		if signedRaw != "" {
+			cache.add(output.SignedBy, signedRaw, time.Now())
+		}
+	}
+
+	if !retryFrom.IsZero() {
+		next = retryFrom
+	}
+	return next, skipped
+}
+
+// handleOutput signs the tx of a signed output and broadcasts it once the threshold is reached.
+// When the tx needs nothing more from this node in its current state (signed by this node, and either
+// below the threshold or broadcast here) it returns the request's raw tx, which then carries this node's
+// signature, to be cached; otherwise "". The output's signed_tx is not used for it: it is a snapshot of
+// the listing and may predate this node's signature. A failed broadcast returns "", so it is retried.
+func handleOutput(ctx context.Context, client *mixin.Client, output *mixin.MultisigUTXO, cfg *Config) (signedRaw string, err error) {
+	log := slog.With(slog.String("utxo_id", output.UTXOID), slog.String("tx", output.SignedBy))
 
 	log.Info("handle output", slog.String("state", output.State), slog.Int("signer_threshold", int(cfg.Group.SignThreshold)))
 
 	sig, err := client.CreateMultisig(ctx, mixin.MultisigActionSign, output.SignedTx)
 	if err != nil {
 		log.Error("CreateMultisig", slog.Any("err", err))
-		return err
+		return "", err
 	}
 
 	signed := govalidator.IsIn(client.ClientID, sig.Signers...)
@@ -121,14 +163,19 @@ func handleOutput(ctx context.Context, client *mixin.Client, output *mixin.Multi
 		sig, err = client.SignMultisig(ctx, sig.RequestID, cfg.Dapp.Pin)
 		if err != nil {
 			log.Error("SignMultisig", slog.Any("err", err))
-			return err
+			return "", err
 		}
 
+		signed = true
 		log.Info("multisig signed", slog.Int("signers", len(sig.Signers)), slog.Int("threshold", int(sig.Threshold)))
 	}
 
+	if signed {
+		signedRaw = sig.RawTransaction
+	}
+
 	if len(sig.Signers) < int(sig.Threshold) {
-		return nil
+		return signedRaw, nil
 	}
 
 	tx, err := mixinnet.NewClient(mixinnet.Config{
@@ -137,11 +184,11 @@ func handleOutput(ctx context.Context, client *mixin.Client, output *mixin.Multi
 	}).SendRawTransaction(ctx, sig.RawTransaction)
 	if err != nil {
 		log.Error("SendRawTransaction", slog.Any("err", err))
-		return err
+		return "", err
 	}
 
 	log.Info("SendRawTransaction", slog.String("hash", formatHash(tx.Hash)))
-	return nil
+	return signedRaw, nil
 }
 
 func formatHash(hash *mixinnet.Hash) string {
