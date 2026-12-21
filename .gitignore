@@ -168,3 +168,9 @@ Temporary Items
 .ionide
 
 # End of https://www.toptal.com/developers/gitignore/api/golang,goland,macos,visualstudiocode
+
+# build output (goreleaser)
+dist/
+/mtg-signer
+/cmd/mtg-sweep/mtg-sweep
+*.log
