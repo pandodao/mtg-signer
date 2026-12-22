@@ -14,6 +14,17 @@ import (
 	"github.com/fox-one/mixin-sdk-go/v2/mixinnet"
 )
 
+// outputs are handled one at a time: after a success wait successPause before the next one; after a
+// failure wait errorPause, then list again from the failed output and retry it with its current state.
+// A failed SignMultisig or SendRawTransaction is first retried in place, up to callRetries times with
+// errorPause in between, so a passing failure costs no new listing or CreateMultisig.
+const (
+	pollInterval = time.Second
+	successPause = 2 * time.Second
+	errorPause   = 5 * time.Second
+	callRetries  = 10
+)
+
 var (
 	configPath    = flag.String("config", "config.yaml", "4swap legacy config file path")
 	sinceDuration = flag.Duration("since", 72*time.Hour, "rollback duration")
@@ -66,15 +77,24 @@ func main() {
 	// txs this node has signed are kept as long as the rollback window
 	cache := newSignedCache(*sinceDuration)
 
-	slog.Info("signer start", slog.Time("offset", opt.Offset))
-
-	for {
+	sleep := func(d time.Duration) bool {
 		select {
 		case <-ctx.Done():
+			return false
+		case <-time.After(d):
+			return true
+		}
+	}
+
+	slog.Info("signer start", slog.Time("offset", opt.Offset))
+
+	wait := pollInterval
+	for {
+		if !sleep(wait) {
 			slog.Info("signer stop....")
 			return
-		case <-time.After(time.Second):
 		}
+		wait = pollInterval
 
 		log := slog.With(slog.Time("offset", opt.Offset))
 
@@ -88,27 +108,35 @@ func main() {
 
 		cache.prune(time.Now())
 
-		next, skipped := handlePage(outputs, opt.Offset, cache, func(output *mixin.MultisigUTXO) (string, error) {
+		handle := func(output *mixin.MultisigUTXO) (string, error) {
 			return handleOutput(ctx, client, output, cfg)
-		})
+		}
+
+		next, skipped, failed := handlePage(outputs, opt.Offset, cache, handle, sleep)
 		opt.Offset = next
 
 		if skipped > 0 {
 			log.Info("skip outputs of handled or cached txs", slog.Int("outputs", skipped), slog.Int("cached_txs", cache.len()))
 		}
+
+		if failed {
+			log.Info("retry the failed output after a pause", slog.Duration("pause", errorPause))
+			wait = errorPause
+		}
 	}
 }
 
-// handlePage handles the signed outputs of a page in order, each tx once: other outputs of a tx
-// handled this round are skipped, and so are outputs whose tx is cached with the same signed_tx.
-// It returns the offset of the next round and the number of outputs skipped. The offset is the last
-// output's updated_at, or the first failed output's, so that output is retried next round while the
-// rest of the page is still handled. handle is handleOutput.
-func handlePage(outputs []*mixin.MultisigUTXO, offset time.Time, cache *signedCache, handle func(*mixin.MultisigUTXO) (string, error)) (next time.Time, skipped int) {
-	var (
-		retryFrom time.Time
-		handled   = map[string]bool{}
-	)
+// handlePage handles the signed outputs of a page one at a time, in order, each tx once: other outputs
+// of a tx handled this round are skipped, and so are outputs whose tx is cached with the same signed_tx.
+// After each success it sleeps successPause before the next output. handle is handleOutput, sleep
+// returns false when stopping.
+//
+// It stops at the first failure and returns failed, with next at the failed output's updated_at: the
+// caller waits errorPause and lists again from there, so the output is retried with its current state
+// (once spent or unlocked it is no longer signed and is passed over). Otherwise next is the last
+// output's updated_at. skipped counts the outputs skipped.
+func handlePage(outputs []*mixin.MultisigUTXO, offset time.Time, cache *signedCache, handle func(*mixin.MultisigUTXO) (string, error), sleep func(time.Duration) bool) (next time.Time, skipped int, failed bool) {
+	handled := map[string]bool{}
 
 	next = offset
 	for _, output := range outputs {
@@ -126,18 +154,20 @@ func handlePage(outputs []*mixin.MultisigUTXO, offset time.Time, cache *signedCa
 		}
 
 		signedRaw, err := handle(output)
-		if err != nil && retryFrom.IsZero() {
-			retryFrom = output.UpdatedAt
+		if err != nil {
+			return next, skipped, true
 		}
+
 		if signedRaw != "" {
 			cache.add(output.SignedBy, signedRaw, time.Now())
 		}
+
+		if !sleep(successPause) {
+			return next, skipped, false
+		}
 	}
 
-	if !retryFrom.IsZero() {
-		next = retryFrom
-	}
-	return next, skipped
+	return next, skipped, false
 }
 
 // handleOutput signs the tx of a signed output and broadcasts it once the threshold is reached.
@@ -160,9 +190,16 @@ func handleOutput(ctx context.Context, client *mixin.Client, output *mixin.Multi
 	log.Info("multisig created", slog.Int("signers", len(sig.Signers)), slog.Bool("signed", signed))
 
 	if !signed && len(sig.Signers) >= int(cfg.Group.SignThreshold) {
-		sig, err = client.SignMultisig(ctx, sig.RequestID, cfg.Dapp.Pin)
+		err = retry(ctx, callRetries, errorPause, func(attempt int) error {
+			req, err := client.SignMultisig(ctx, sig.RequestID, cfg.Dapp.Pin)
+			if err != nil {
+				log.Error("SignMultisig", slog.Int("attempt", attempt), slog.Any("err", err))
+				return err
+			}
+			sig = req
+			return nil
+		})
 		if err != nil {
-			log.Error("SignMultisig", slog.Any("err", err))
 			return "", err
 		}
 
@@ -178,12 +215,22 @@ func handleOutput(ctx context.Context, client *mixin.Client, output *mixin.Multi
 		return signedRaw, nil
 	}
 
-	tx, err := mixinnet.NewClient(mixinnet.Config{
+	node := mixinnet.NewClient(mixinnet.Config{
 		Safe:  false,
 		Hosts: []string{"http://node-42.f1ex.io:8239"},
-	}).SendRawTransaction(ctx, sig.RawTransaction)
+	})
+
+	var tx *mixinnet.Transaction
+	err = retry(ctx, callRetries, errorPause, func(attempt int) error {
+		t, err := node.SendRawTransaction(ctx, sig.RawTransaction)
+		if err != nil {
+			log.Error("SendRawTransaction", slog.Int("attempt", attempt), slog.Any("err", err))
+			return err
+		}
+		tx = t
+		return nil
+	})
 	if err != nil {
-		log.Error("SendRawTransaction", slog.Any("err", err))
 		return "", err
 	}
 
@@ -197,4 +244,22 @@ func formatHash(hash *mixinnet.Hash) string {
 	}
 
 	return hex.EncodeToString(hash[:])
+}
+
+// retry calls fn, and while it fails calls it again up to retries more times, waiting pause before each
+// retry. attempt counts from 1. It returns nil on the first success, otherwise the last error; it stops
+// early when ctx is done.
+func retry(ctx context.Context, retries int, pause time.Duration, fn func(attempt int) error) error {
+	for attempt := 1; ; attempt++ {
+		err := fn(attempt)
+		if err == nil || attempt > retries {
+			return err
+		}
+
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(pause):
+		}
+	}
 }
